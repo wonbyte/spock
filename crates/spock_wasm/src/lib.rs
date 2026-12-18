@@ -517,6 +517,7 @@ pub fn lint_report(source: &str, options: &LintWasmOptions) -> String {
         max_distinct: options.max_distinct.unwrap_or(50_000),
         no_search: options.no_search,
         root: None,
+        searches: Default::default(),
     };
     let report = run_lint(path, source, &program, &lint_opts);
     let mut val = lint_to_json(&report);
