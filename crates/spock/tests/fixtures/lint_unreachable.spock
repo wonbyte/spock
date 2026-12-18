@@ -1,0 +1,62 @@
+// `spock lint`'s `// spock:` comments (tests/lint.rs, RFD0027). Nothing clears `rec`, so
+// its `None` arm and `reset` are never taken, nor is `set`'s `then` arm: their comments hold,
+// and lint reports none of them dead. `bump` runs at 2, so its comment is false: an
+// `unreachable-taken` error. The comment in `next` marks nothing, and the one in `bump` isn't
+// a directive spock knows: two warnings.
+
+struct State {
+    n: 0..=2,
+    rec: Option<0..=2>,
+}
+
+impl State {
+    action init() -> State {
+        State { n: 0, rec: Some(0) }
+    }
+
+    fn last(self) -> 0..=2 {
+        match self.rec {
+            Some(v) => v,
+            // spock: unreachable -- every state holds a record
+            None => 0,
+        }
+    }
+
+    action set(self) -> State {
+        require self.n < 2;
+        if self.n == 2 {
+            // spock: unreachable -- `set` requires `n < 2`
+            self
+        } else {
+            State { n: self.n + 1, rec: Some(self.last()) }
+        }
+    }
+
+    // spock: unreachable -- nothing clears the record
+    action reset(self) -> State {
+        require self.rec == None;
+        State { n: 0, rec: Some(0) }
+    }
+
+    action bump(self) -> State {
+        // spock: unreachble -- misspelled
+        let m = self.n;
+        if self.n == 2 {
+            // spock: unreachable -- false: `bump` runs at 2
+            self
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        // spock: unreachable -- marks nothing: no arm or action starts below
+        any { self.set(), self.reset(), self.bump() }
+    }
+}
+
+model fixed {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}

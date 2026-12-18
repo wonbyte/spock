@@ -173,6 +173,35 @@ fn an_arm_no_model_takes_is_a_spec_bug_and_one_another_model_takes_is_configurat
 }
 
 #[test]
+fn an_unreachable_comment_is_checked_not_trusted() {
+    let (code, report) = lint(&["crates/spock/tests/fixtures/lint_unreachable.spock"]);
+    // The false claim is an error, and an error fails the lint.
+    assert_eq!(code, 1, "{report}");
+    let mut got: Vec<(String, String, u64)> = report["lints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            let line = l["location"]["line"].as_u64().unwrap();
+            (l["code"].as_str().unwrap().into(), l["severity"].as_str().unwrap().into(), line)
+        })
+        .collect();
+    got.sort();
+    let find = |code: &str, severity: &str, line: u64| (code.into(), severity.into(), line);
+    // The claims on `rec`'s `None` arm, `set`'s `then` arm and `reset` hold: no `dead-arm`
+    // and no `dead-action` for them, and nothing else.
+    assert_eq!(
+        got,
+        [
+            find("directive-unattached", "warning", 53),
+            find("directive-unknown", "warning", 42),
+            find("unreachable-taken", "error", 45),
+        ],
+        "{report}"
+    );
+}
+
+#[test]
 fn a_symmetry_over_one_atom_is_inert() {
     let (code, report) = lint(&[
         "crates/spock/tests/fixtures/symmetry_inert.spock",

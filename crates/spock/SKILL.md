@@ -509,6 +509,7 @@ post-state; never use model predictions as observations.
 | `check` / `prove` | 0: all expectations match completely; 1: unexpected semantic answer; 15: unknown/incomplete scope; 150: source/checker/infrastructure error |
 | `fmt --check` | 0: already formatted; 1: differs; 150: selection/syntax/I/O failure |
 | `test` | 0: all selected `test` blocks match their expectation; 1: failure or coverage gate miss; 150: spec error |
+| `lint` | 0: no finding is an error; 1: an error, a refuted `// spock: unreachable`; 150: a model didn't load |
 | Invalid command line | 2 |
 
 For raw check/prove exits, pass `--ignore-expect`: 0/actual success, 10/false assumptions,
@@ -517,6 +518,13 @@ For raw check/prove exits, pass `--ignore-expect`: 0/actual success, 10/false as
 `trace` retains 0/match, 12/invariant, 13/step property, 14/divergence, 16/matched but failed
 coverage gates, and 150/error. It never grades the model's `expect`.
 
+- `spock lint` reports a `dead-arm` (an `if`/`match` arm no reachable state takes) or a
+  `dead-action` (an action of `next` no reachable state enables). When the design rules one
+  out and the code keeps it, say so where it starts, `// spock: unreachable -- <reason>`: in
+  the comment lines directly above a `match` arm, an `action` or a `require let` (its
+  refusal), or right after the `{` of an `if`, `else` or arm block. Lint checks the claim:
+  quiet while no state takes it, an `unreachable-taken` error (exit 1) once one does, in each
+  model it searches (models with an `expect` aren't). See RFD0027.
 - `spock check --gpu` JIT-compiles bit-packed exact-state kernels to Apple Silicon Metal
   (macOS) or zero-SDK NVIDIA CUDA/PTX (Linux) with zero lossy fingerprints, replaying
   violations on CPU for shortest traces and falling back to CPU when a model is ineligible.
