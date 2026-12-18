@@ -40,11 +40,14 @@ impl State {
 
     action bump(self) -> State {
         // spock: unreachble -- misspelled
+        // spock: unreachable because nothing reads it
         let m = self.n;
         if self.n == 2 {
             // spock: unreachable -- false: `bump` runs at 2
             self
         } else {
+            // spock: unreachable -- the `else` arm, or the refusal below?
+            require let Some(r) = self.rec;
             self
         }
     }

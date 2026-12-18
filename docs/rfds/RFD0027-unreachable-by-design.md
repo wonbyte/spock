@@ -70,8 +70,9 @@ Then `spock lint`:
   them;
 - reports `unreachable-taken`, an error, at the comment, for a model whose search takes one
   of them, and exits 1;
-- reports `directive-unattached` for a `// spock: unreachable` that marks nothing, and
-  `directive-unknown` for `// spock: <anything else>`, both warnings.
+- reports `directive-unattached` for a `// spock: unreachable` that marks nothing,
+  `directive-ambiguous` for one whose place names two targets, and `directive-unknown` for
+  `// spock: <anything else>` (a reason without `--` among them), all warnings.
 
 ## Reference-level explanation
 
@@ -93,7 +94,11 @@ A directive marks one target, given by where it sits:
 | After the `{` of an `if`'s block, an `else` block or a `match` arm's block: on the `{` line, or in the run of comment lines right after it | that arm |
 
 A blank line ends a run. On a line with several blocks' `{`, a comment marks the block of
-the nearest `{` before it. An `else if`'s arm is the inner `if`; mark the inner `if`'s arms.
+the nearest `{` before it. A comment whose place names two targets, the lines right after an
+arm block's `{` that are also directly above a `require let`, marks neither and is a
+`directive-ambiguous` warning: on the `{` line it marks the arm, and a blank line between
+the `{` line and it leaves only the `require let`'s refusal. A `"` in a character literal
+(`'"'`) starts no string. An `else if`'s arm is the inner `if`; mark the inner `if`'s arms.
 `spock fmt` moves a comment after a `{` to the next line, where it marks the same arm.
 
 Arms are matched to the engine's (`spock_engine::check_arms`) by the decision's span (an
@@ -121,7 +126,8 @@ language server shows lint's static findings, the two directive warnings among t
 ## Drawbacks
 
 - A comment with meaning is easy to miss in review, and a typo'd one would mean nothing; the
-  `directive-unknown` and `directive-unattached` warnings make the second visible.
+  `directive-unknown`, `directive-unattached` and `directive-ambiguous` warnings make the
+  second visible.
 - A claim is checked only in the models lint searches. `spock lint --model a` doesn't see that
   model `b` takes the arm; linting the file does.
 

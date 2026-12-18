@@ -189,13 +189,17 @@ fn an_unreachable_comment_is_checked_not_trusted() {
     got.sort();
     let find = |code: &str, severity: &str, line: u64| (code.into(), severity.into(), line);
     // The claims on `rec`'s `None` arm, `set`'s `then` arm and `reset` hold: no `dead-arm`
-    // and no `dead-action` for them, and nothing else.
+    // and no `dead-action` for them. The comment that could mark the `else` arm or the
+    // `require let` below it marks neither, so the refusal's `dead-arm` stays.
     assert_eq!(
         got,
         [
-            find("directive-unattached", "warning", 53),
+            find("dead-arm", "warning", 50),
+            find("directive-ambiguous", "warning", 49),
+            find("directive-unattached", "warning", 56),
             find("directive-unknown", "warning", 42),
-            find("unreachable-taken", "error", 45),
+            find("directive-unknown", "warning", 43),
+            find("unreachable-taken", "error", 46),
         ],
         "{report}"
     );

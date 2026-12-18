@@ -24,8 +24,9 @@
 //!   comment marks, which a reachable state of the model takes ([`directive`], RFD0027). The
 //!   arms and actions such a comment marks, and no state takes, get no `dead-arm` or
 //!   `dead-action`.
-//! - `directive-unattached` and `directive-unknown` (warning, `annotation`): a `// spock:`
-//!   comment that marks nothing, or says something spock doesn't know.
+//! - `directive-unattached`, `directive-ambiguous` and `directive-unknown` (warning,
+//!   `annotation`): a `// spock:` comment that marks nothing, whose place names two targets,
+//!   or that says something spock doesn't know.
 
 pub mod symmetry;
 
@@ -652,12 +653,31 @@ fn directive_lints(
         .all
         .iter()
         .filter_map(|d| match (&d.claim, &d.target) {
+            (directive::Claim::Unknown(word), _) if word.starts_with("unreachable ") => Some(lint(
+                d,
+                "directive-unknown",
+                format!(
+                    "`spock: {word}` isn't a directive spock knows: a reason after \
+                         `unreachable` goes after `--`"
+                ),
+                "write `// spock: unreachable -- <reason>`",
+            )),
             (directive::Claim::Unknown(word), _) => Some(lint(
                 d,
                 "directive-unknown",
                 format!("`spock: {word}` isn't a directive spock knows; it knows `unreachable`"),
                 "write `// spock: unreachable -- <reason>`, or start the comment with another \
                  word than `spock:`",
+            )),
+            (directive::Claim::Unreachable, None) if d.ambiguous => Some(lint(
+                d,
+                "directive-ambiguous",
+                "`spock: unreachable` could mark the arm whose block it opens or the \
+                 `require let` below it, so it marks neither"
+                    .to_string(),
+                "to mark the arm, put it on the `{` line after the `{`, or leave a blank line \
+                 between it and the `require let`; to mark the `require let`'s refusal, leave \
+                 a blank line between the `{` line and it",
             )),
             (directive::Claim::Unreachable, None) => Some(lint(
                 d,

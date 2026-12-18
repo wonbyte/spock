@@ -524,7 +524,9 @@ coverage gates, and 150/error. It never grades the model's `expect`.
   the comment lines directly above a `match` arm, an `action` or a `require let` (its
   refusal), or right after the `{` of an `if`, `else` or arm block. Lint checks the claim:
   quiet while no state takes it, an `unreachable-taken` error (exit 1) once one does, in each
-  model it searches (models with an `expect` aren't). See RFD0027.
+  model it searches (models with an `expect` aren't; `--model a` checks only `a`). A comment
+  after an arm block's `{` and directly above a `require let` marks neither (a
+  `directive-ambiguous` warning): put it on the `{` line for the arm. See RFD0027.
 - `spock check --gpu` JIT-compiles bit-packed exact-state kernels to Apple Silicon Metal
   (macOS) or zero-SDK NVIDIA CUDA/PTX (Linux) with zero lossy fingerprints, replaying
   violations on CPU for shortest traces and falling back to CPU when a model is ineligible.

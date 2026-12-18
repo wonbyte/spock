@@ -46,6 +46,9 @@ pub(crate) struct Directive {
     pub(crate) span: Span,
     pub(crate) claim: Claim,
     pub(crate) target: Option<Target>,
+    /// Its place names more than one target (the line after an arm block's `{` that is also
+    /// directly above a `require let`), so it marks none of them.
+    pub(crate) ambiguous: bool,
 }
 
 /// The directives of every file of a program.
@@ -137,12 +140,23 @@ pub(crate) fn scan(path: &str, file: u32, text: &str) -> Vec<Directive> {
         .map(|(lo, hi, claim)| {
             let line = lines.line_of(lo);
             // On a line with several blocks' `{`, the comment marks the nearest before it.
-            let target = places
-                .iter()
-                .filter(|p| p.line == line && lo >= p.after)
-                .max_by_key(|p| p.after)
-                .map(|p| p.target.clone());
-            Directive { path: path.to_string(), span: Span { file, lo, hi }, claim, target }
+            let here: Vec<&Place> =
+                places.iter().filter(|p| p.line == line && lo >= p.after).collect();
+            let nearest = here.iter().map(|p| p.after).max();
+            let mut targets: Vec<&Target> =
+                here.iter().filter(|p| Some(p.after) == nearest).map(|p| &p.target).collect();
+            targets.dedup();
+            // A place that names two targets marks neither: guessing would check a claim the
+            // author didn't make, and quiet the finding they meant to quiet.
+            let ambiguous = targets.len() > 1;
+            let target = if ambiguous { None } else { targets.first().map(|&t| t.clone()) };
+            Directive {
+                path: path.to_string(),
+                span: Span { file, lo, hi },
+                claim,
+                target,
+                ambiguous,
+            }
         })
         .collect()
 }
@@ -156,6 +170,18 @@ fn comment_start(line: &str) -> Option<usize> {
         match bytes[i] {
             b'\\' if in_string => i += 1,
             b'"' => in_string = !in_string,
+            // A character literal, so its `"` opens no string: `'"'`, `'\\''`, `'é'`.
+            b'\'' if !in_string => {
+                let rest = &line[i + 1..];
+                let width = if let Some(escaped) = rest.strip_prefix('\\') {
+                    escaped.chars().next().map_or(1, |c| 1 + c.len_utf8())
+                } else {
+                    rest.chars().next().map_or(0, char::len_utf8)
+                };
+                if line.as_bytes().get(i + 1 + width) == Some(&b'\'') {
+                    i += 1 + width;
+                }
+            }
             b'/' if !in_string && bytes.get(i + 1) == Some(&b'/') => return Some(i),
             _ => {}
         }
@@ -527,9 +553,48 @@ fn f(b: Bool) -> Int {
     }
 
     #[test]
+    fn a_place_that_names_two_targets_marks_neither() {
+        // Right after the `then` block's `{` and directly above a `require let`: either could
+        // be meant, so neither is marked and lint says so.
+        let text = "\
+struct S { o: Option<0..=2> }
+
+impl S {
+    action step(self) -> S {
+        if self.o == None {
+            // spock: unreachable
+            require let Some(z) = self.o;
+            self
+        } else {
+            self
+        }
+    }
+}
+";
+        let found = scan("t.spock", 0, text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].target, None);
+        assert!(found[0].ambiguous);
+
+        // On the `{` line it marks the arm; after a blank line, the `require let`.
+        let on_brace =
+            text.replace(" {\n            // spock: unreachable", " { // spock: unreachable");
+        let found = targets(&on_brace);
+        assert!(matches!(found[0].1, Some(Target::Arm { index: 0, .. })), "{found:?}");
+        let spaced = text.replace(" {\n            // spock:", " {\n\n            // spock:");
+        let found = scan("t.spock", 0, &spaced);
+        assert!(!found[0].ambiguous);
+        assert!(matches!(found[0].target, Some(Target::Arm { index: 1, of: 2, .. })));
+    }
+
+    #[test]
     fn a_comment_in_a_string_isnt_a_directive() {
         assert_eq!(comment_start(r#"let s = "// spock: unreachable";"#), None);
         assert_eq!(comment_start(r#"let s = "a \" // b"; // c"#), Some(21));
         assert_eq!(comment_start("x // spock: unreachable"), Some(2));
+        // A character literal's `"` opens no string.
+        assert_eq!(comment_start(r#"let q = '"'; // c"#), Some(13));
+        assert_eq!(comment_start(r#"let q = '\''; // c"#), Some(14));
+        assert_eq!(comment_start("let q = 'é'; // c"), Some(14));
     }
 }
