@@ -10,16 +10,19 @@
 //! decision that reads nothing but constants. The rest, dead in every model searched, are
 //! warnings: code the spec can never run, whatever the model.
 
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 use spock_engine::{Arm, ArmKind, Options, Outcome};
 use spock_ir::Program;
 use spock_report::json::Location;
 
-use crate::{Lint, span_location, span_text};
+use crate::{Lint, Searches, span_location, span_text};
 
 /// An arm's key across models: the decision's place (file, line, column) and the arm's index.
-type Key = (String, usize, usize, u32);
+pub(crate) type Key = (String, usize, usize, u32);
 
 fn arm_key(spec: &str, source: &str, program: &Program, arm: &Arm) -> Option<Key> {
     let loc = span_location(spec, source, program, arm.decision)?;
@@ -32,6 +35,7 @@ pub(crate) fn lints(
     program: &Program,
     budget: u64,
     root: Option<&std::path::Path>,
+    searches: &Searches,
 ) -> Vec<Lint> {
     let options = Options { max_distinct: Some(budget), ..Options::exact() };
     let (report, found) = spock_engine::check_arms(program, &options);
@@ -53,22 +57,26 @@ pub(crate) fn lints(
         .into_iter()
         .filter(|m| m != model)
         .collect();
-    let taken: Vec<(String, HashSet<Key>)> = others
+    // Each sibling is searched once per run, whichever model of the file is linted.
+    let taken: Vec<(String, Arc<HashSet<Key>>)> = others
         .iter()
         .filter_map(|m| {
-            let mut other = crate::load_sibling(spec, source, m, root)?;
-            // Strip invariants/properties/deadlock so negative-test (`expect = invariant(...)`)
-            // sibling models explore all reachable arms under their constants.
-            other.model.invariants.clear();
-            other.model.inductive.clear();
-            other.model.step_properties.clear();
-            other.model.properties.clear();
-            other.model.deadlock = false;
-            let (_, arms) = spock_engine::check_arms(&other, &options);
-            let keys: HashSet<Key> = arms
-                .into_iter()
-                .filter_map(|(arm, hit)| hit.then(|| arm_key(spec, source, &other, &arm)).flatten())
-                .collect();
+            let key = (spec.to_owned(), m.clone(), budget);
+            let keys = searches.arms.get_or(key, || {
+                let mut other = crate::load_sibling(spec, source, m, root)?;
+                // Strip invariants/properties/deadlock so negative-test
+                // (`expect = invariant(...)`) sibling models explore all reachable arms under
+                // their constants.
+                crate::strip_checks(&mut other);
+                let (_, arms) = spock_engine::check_arms(&other, &options);
+                let keys = arms
+                    .into_iter()
+                    .filter_map(|(arm, hit)| {
+                        hit.then(|| arm_key(spec, source, &other, &arm)).flatten()
+                    })
+                    .collect();
+                Some(Arc::new(keys))
+            })?;
             Some((m.clone(), keys))
         })
         .collect();
