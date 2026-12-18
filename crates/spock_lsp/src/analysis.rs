@@ -144,6 +144,7 @@ impl Checked {
                     continue;
                 }
                 let severity = match lint.severity {
+                    "error" => DiagnosticSeverity::Error,
                     "warning" => DiagnosticSeverity::Warning,
                     _ => DiagnosticSeverity::Note,
                 };
