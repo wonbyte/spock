@@ -4,6 +4,9 @@
 //!
 //! Uses the same recursive `./spec` discovery and `--model` / `--filter` / `--root` selection as
 //! `spock check` and `spock prove`.
+//!
+//! Exits 1 when a finding is an error: a `// spock: unreachable` comment whose arm or action a
+//! reachable state takes (RFD0027).
 
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 
@@ -102,6 +105,7 @@ pub fn run(args: LintArgs) -> ExitCode {
     };
 
     let mut clean_models = 0usize;
+    let mut total_errors = 0usize;
     let mut total_warnings = 0usize;
     let mut total_notes = 0usize;
     let mut failed_models = 0usize;
@@ -177,8 +181,10 @@ pub fn run(args: LintArgs) -> ExitCode {
                     report.lints.retain(|l| l.code != "symmetry-undeclared");
                 }
 
+                let errors = report.lints.iter().filter(|l| l.severity == "error").count();
                 let warnings = report.lints.iter().filter(|l| l.severity == "warning").count();
-                let notes = report.lints.len() - warnings;
+                let notes = report.lints.len() - warnings - errors;
+                total_errors += errors;
                 total_warnings += warnings;
                 total_notes += notes;
                 if report.lints.is_empty() {
@@ -204,8 +210,14 @@ pub fn run(args: LintArgs) -> ExitCode {
                     continue;
                 }
 
-                let counts = format_counts(warnings, notes);
-                let badge = if warnings > 0 { pal.yellow("warn") } else { pal.cyan("note") };
+                let counts = format_counts(errors, warnings, notes);
+                let badge = if errors > 0 {
+                    pal.red("FAIL")
+                } else if warnings > 0 {
+                    pal.yellow("warn")
+                } else {
+                    pal.cyan("note")
+                };
                 println!(
                     "{badge}  {} {}",
                     pal.bold(&case.label()),
@@ -222,23 +234,42 @@ pub fn run(args: LintArgs) -> ExitCode {
         let elapsed = start.elapsed().as_secs_f64();
         let total = cases.len();
         let noun = if total == 1 { "model" } else { "models" };
-        let mark = if total_warnings == 0 && failed_models == 0 { "🖖 " } else { "" };
-        let mut parts = vec![
-            format!("{clean_models} clean"),
+        let mark = if total_errors == 0 && total_warnings == 0 && failed_models == 0 {
+            "🖖 "
+        } else {
+            ""
+        };
+        let mut parts = vec![format!("{clean_models} clean")];
+        if total_errors > 0 {
+            parts.push(format!("{total_errors} {}", plural(total_errors, "error", "errors")));
+        }
+        parts.extend([
             format!("{total_warnings} {}", plural(total_warnings, "warning", "warnings")),
             format!("{total_notes} {}", plural(total_notes, "note", "notes")),
-        ];
+        ]);
         if failed_models > 0 {
             parts.push(format!("{failed_models} failed"));
         }
         println!("{mark}{total} {noun}: {} ({elapsed:.2} s)", parts.join(", "));
     }
 
-    if failed_models > 0 { ExitCode::from(SPEC_ERROR) } else { ExitCode::SUCCESS }
+    if failed_models > 0 {
+        ExitCode::from(SPEC_ERROR)
+    } else if total_errors > 0 {
+        // A finding that is an error, a `spock: unreachable` claim the search refuted, fails
+        // the lint as a differing file fails `spock fmt --check`.
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn print_finding(lint: &Lint, pal: Palette, verbose: bool) {
-    let sev = if lint.severity == "warning" { pal.yellow("warning") } else { pal.cyan("note") };
+    let sev = match lint.severity {
+        "error" => pal.red("error"),
+        "warning" => pal.yellow("warning"),
+        _ => pal.cyan("note"),
+    };
     let code = pal.bold(&format!("[{}]", lint.code));
     let loc = match &lint.location {
         Some(l) => format!(" {}", pal.dim(&format!("{}:{}:{}", l.file, l.line, l.column))),
@@ -283,14 +314,14 @@ fn format_measured(m: &serde_json::Value) -> Option<String> {
     Some(s)
 }
 
-fn format_counts(warnings: usize, notes: usize) -> String {
-    match (warnings, notes) {
-        (w, 0) => format!("{w} {}", plural(w, "warning", "warnings")),
-        (0, n) => format!("{n} {}", plural(n, "note", "notes")),
-        (w, n) => {
-            format!("{w} {}, {n} {}", plural(w, "warning", "warnings"), plural(n, "note", "notes"))
-        }
-    }
+fn format_counts(errors: usize, warnings: usize, notes: usize) -> String {
+    let parts: Vec<String> =
+        [(errors, "error", "errors"), (warnings, "warning", "warnings"), (notes, "note", "notes")]
+            .into_iter()
+            .filter(|(n, _, _)| *n > 0)
+            .map(|(n, one, many)| format!("{n} {}", plural(n, one, many)))
+            .collect();
+    parts.join(", ")
 }
 
 fn plural(n: usize, singular: &'static str, plural: &'static str) -> &'static str {
