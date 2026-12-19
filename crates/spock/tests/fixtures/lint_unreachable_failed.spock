@@ -1,0 +1,32 @@
+// `spock lint`'s exit code (tests/lint.rs, RFD0027): model `refuted` takes the arm its
+// comment says is unreachable, an error (1), and model `broken` doesn't load (150), which
+// wins.
+
+struct State {
+    n: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State { n: 0 }
+    }
+
+    action next(self) -> State {
+        if self.n == 0 {
+            // spock: unreachable -- false: taken from `init`
+            State { n: 1 }
+        } else {
+            self
+        }
+    }
+}
+
+model refuted {
+    init = State::init;
+    next = State::next;
+}
+
+model broken {
+    init = State::missing;
+    next = State::next;
+}

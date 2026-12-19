@@ -1,7 +1,7 @@
 # RFD0027 - Unreachable by design
 
 - Feature Name: `unreachable-directive`
-- Status: Draft
+- Status: Implemented
 - Start Date: 2026-12-18
 
 ## Summary
@@ -90,16 +90,24 @@ A directive marks one target, given by where it sits:
 |---|---|
 | In the run of comment lines directly above a `match` arm (the arm's pattern starts its line) | that arm |
 | In the run of comment lines directly above an `action` | the action |
-| In the run of comment lines directly above a `require let` | the arm that refuses the step |
+| In the run of comment lines directly above a `require let`, or at the end of its line | the arm that refuses the step |
 | After the `{` of an `if`'s block, an `else` block or a `match` arm's block: on the `{` line, or in the run of comment lines right after it | that arm |
 
-A blank line ends a run. On a line with several blocks' `{`, a comment marks the block of
-the nearest `{` before it. A comment whose place names two targets, the lines right after an
-arm block's `{` that are also directly above a `require let`, marks neither and is a
-`directive-ambiguous` warning: on the `{` line it marks the arm, and a blank line between
-the `{` line and it leaves only the `require let`'s refusal. A `"` in a character literal
-(`'"'`) starts no string. An `else if`'s arm is the inner `if`; mark the inner `if`'s arms.
-`spock fmt` moves a comment after a `{` to the next line, where it marks the same arm.
+A blank line ends a run. On a line with several places (blocks' `{`, a `require let`'s value),
+a comment marks the nearest before it. A comment whose place names two targets, the lines
+right after an arm block's `{` that are also directly above a `require let`, marks neither
+and is a `directive-ambiguous` warning. To mark the arm, leave a blank line between the
+comment and the `require let`; to mark the refusal, put the comment at the end of the
+`require let`'s line. Both survive `spock fmt`, which moves a comment after a `{` to the
+next line (where, but for that case, it marks the same arm) and drops a blank line right
+after a `{`. An `else if`'s arm is the inner `if`; mark the inner `if`'s arms.
+
+A `//` inside a string, a character literal (`'"'`) or a `/* */` comment starts no
+directive; `/// spock:` is read as `// spock:`, since spock has no doc comments.
+
+The engine lowers a `match` with a guard (`P if g => ..`) into other decisions, so its arms
+aren't the source's: a directive on one is a `directive-unchecked` warning. Move the guard
+into the arm's body (`P => if g { .. } else { .. }`) to mark it.
 
 Arms are matched to the engine's (`spock_engine::check_arms`) by the decision's span (an
 `if`'s condition, a `match`'s scrutinee, a `require let`'s value) and the arm's index;
@@ -114,6 +122,11 @@ checks statically only):
   stopped: one witness refutes the claim), is an `unreachable-taken` error.
 - An arm or action a directive marks, which the search didn't take, gets no `dead-arm` or
   `dead-action`.
+- A directive the search can't check is a `directive-unchecked` warning: one on an arm of a
+  decision no action of the model evaluates (in `init`, an invariant or a property, a `fn`
+  no action calls), one on an action `next` doesn't take (`init`, `next` itself, an unused
+  action), and one on an action of a model whose coverage search gave no answer (it found a
+  violation first). Lint never reports a claim it didn't check as one that holds.
 
 A model with an `expect` is a model of a bug, so a directive's claim isn't checked in it: the
 arm a bug model takes is often exactly the one the fixed design rules out. Such a model still
@@ -121,7 +134,9 @@ counts, as today, for the configuration note on a dead arm or action another mod
 
 `spock lint` exits 1 when any finding is an error, after any failed model's 150. Severity
 `error` is new in the JSON report's `severity`; no field changes, so `version` stays 1. The
-language server shows lint's static findings, the two directive warnings among them.
+language server shows lint's static findings, the directive warnings that need no search
+among them (`directive-unattached`, `directive-ambiguous`, `directive-unknown`, and
+`directive-unchecked` on a guarded `match`'s arm).
 
 ## Drawbacks
 
@@ -130,6 +145,8 @@ language server shows lint's static findings, the two directive warnings among t
   second visible.
 - A claim is checked only in the models lint searches. `spock lint --model a` doesn't see that
   model `b` takes the arm; linting the file does.
+- Each model's report is whole on its own, so a misplaced directive is reported once per
+  model of the file (and per spec that imports its file).
 
 ## Rationale and alternatives
 

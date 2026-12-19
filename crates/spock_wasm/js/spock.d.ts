@@ -104,7 +104,7 @@ export interface LintOptions {
 
 export interface LintFinding {
   code: string;
-  severity: "warning" | "note" | string;
+  severity: "error" | "warning" | "note" | string;
   class: string;
   message: string;
   location?: { file?: string; line?: number; column?: number };

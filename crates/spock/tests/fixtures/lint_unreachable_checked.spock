@@ -1,0 +1,72 @@
+// What `spock lint` checks of `// spock: unreachable` claims, and what it says it can't
+// (tests/lint.rs, RFD0027).
+//
+// - `up`'s claim is false in both models: `next` takes it, an `unreachable-taken` error.
+// - The `then` arm of `if WIDE` is taken in model `wide` only: an error there, and in
+//   `narrow` the claim holds.
+// - `init` isn't an action `next` takes, `small`'s decision is evaluated only by the
+//   invariant, and `pick`'s `match` has a guard: none of the three claims can be checked, so
+//   each is a `directive-unchecked` warning rather than a claim that holds.
+
+const WIDE: Bool;
+
+struct State {
+    n: 0..=2,
+    o: Option<0..=2>,
+}
+
+impl State {
+    // spock: unreachable -- unchecked: `init` isn't an action of `next`
+    action init() -> State {
+        State { n: 0, o: Some(1) }
+    }
+
+    fn small(self) -> Bool {
+        if self.n < 3 {
+            // spock: unreachable -- unchecked: only the invariant evaluates it
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pick(self) -> 0..=2 {
+        match self.o {
+            Some(v) if v > 1 => 0,
+            // spock: unreachable -- unchecked: a guarded `match`'s arm
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    // spock: unreachable -- false: `next` takes it
+    action up(self) -> State {
+        require self.n < 2;
+        if WIDE {
+            // spock: unreachable -- false in model `wide`
+            State { n: self.n + 1, o: Some(self.pick()) }
+        } else {
+            State { n: self.n + 1, o: self.o }
+        }
+    }
+
+    action next(self) -> State {
+        self.up()
+    }
+}
+
+model narrow {
+    init = State::init;
+    next = State::next;
+    invariants = [State::small];
+    deadlock = false;
+    const WIDE = false;
+}
+
+model wide {
+    init = State::init;
+    next = State::next;
+    invariants = [State::small];
+    deadlock = false;
+    const WIDE = true;
+}

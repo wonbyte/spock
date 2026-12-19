@@ -54,6 +54,19 @@ pub(crate) fn lints(
             ))
         })
         .collect();
+    // A claim on a decision the engine never compiled for this model (in `init`, an
+    // invariant's helper, a `fn` the actions never call) is checked by nothing: say so.
+    let compiled: Vec<Arm> = found.iter().map(|(arm, _)| *arm).collect();
+    out.extend(directives.unchecked_arms(program, &compiled).into_iter().map(|d| {
+        crate::directive_unchecked(
+            spec,
+            source,
+            program,
+            d,
+            "no action of the model evaluates this decision (it is in `init`, an invariant or \
+             a property, or a `fn` no action calls), so no search checks it",
+        )
+    }));
     // Only report dead arms after a complete, clean search.
     if report.outcome != Outcome::Ok || report.distinct >= budget {
         return out;

@@ -1,8 +1,9 @@
 // `spock lint`'s `// spock:` comments (tests/lint.rs, RFD0027). Nothing clears `rec`, so
 // its `None` arm and `reset` are never taken, nor is `set`'s `then` arm: their comments hold,
 // and lint reports none of them dead. `bump` runs at 2, so its comment is false: an
-// `unreachable-taken` error. The comment in `next` marks nothing, and the one in `bump` isn't
-// a directive spock knows: two warnings.
+// `unreachable-taken` error. The comment in `next` marks nothing, the two above `bump`'s
+// `let` aren't directives spock knows (a typo, and a reason without `--`), and the one in
+// `bump`'s `else` could mark the arm or the `require let` below it: four warnings.
 
 struct State {
     n: 0..=2,

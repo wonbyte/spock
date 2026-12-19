@@ -613,7 +613,7 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_lint",
-        description = "Lint one or more `.spock` models (a file, a directory, or default `./spec`) for symmetry issues, dead actions, redundant guards, and unreachable decision arms, with structured fixes and optional measured reductions."
+        description = "Lint one or more `.spock` models (a file, a directory, or default `./spec`) for symmetry issues, dead actions, redundant guards, and unreachable decision arms, and checks `// spock: unreachable` claims (a refuted one is an `error`), with structured fixes and optional measured reductions."
     )]
     fn spock_lint(&self, Parameters(args): Parameters<LintToolArgs>) -> Result<String, String> {
         let root_path = self.resolve_opt_path(args.root.as_deref(), "root")?.map(PathBuf::from);

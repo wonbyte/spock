@@ -26,6 +26,10 @@ pub(crate) enum Target {
     Arm { lo: u32, hi: u32, index: u32, of: u32 },
     /// The action whose item starts on `line` (1-based).
     Action { line: usize },
+    /// Arm `index` of a `match` (scrutinee at `lo..hi`) that has a guard. The engine lowers a
+    /// guarded `match` into other decisions, so lint can't name its arms: a directive here is
+    /// checked by nothing (`directive-unchecked`).
+    GuardedArm { lo: u32, hi: u32, index: u32 },
 }
 
 /// What a directive says.
@@ -55,12 +59,15 @@ pub(crate) struct Directive {
 #[derive(Default)]
 pub(crate) struct Directives {
     pub(crate) all: Vec<Directive>,
+    /// Each file's text, by path, read once.
+    texts: std::collections::HashMap<String, String>,
 }
 
 impl Directives {
     /// The directives of `program`'s files: `source` for `spec`, the others read from disk.
     pub(crate) fn of(spec: &str, source: &str, program: &Program) -> Directives {
         let mut all = Vec::new();
+        let mut texts = std::collections::HashMap::new();
         for (index, path) in program.files.iter().enumerate() {
             let text = if path == spec {
                 source.to_string()
@@ -71,8 +78,9 @@ impl Directives {
                 }
             };
             all.extend(scan(path, index as u32, &text));
+            texts.insert(path.clone(), text);
         }
-        Directives { all }
+        Directives { all, texts }
     }
 
     /// The `unreachable` directive on arm `index` of the decision at `decision`, if any.
@@ -91,36 +99,93 @@ impl Directives {
     }
 
     /// The `unreachable` directive on the action that starts at `at`, if any.
-    pub(crate) fn action(
-        &self,
-        program: &Program,
-        source: &str,
-        spec: &str,
-        at: Span,
-    ) -> Option<&Directive> {
+    pub(crate) fn action(&self, program: &Program, at: Span) -> Option<&Directive> {
         let path = program.files.get(at.file as usize)?;
-        let line = if path == spec {
-            spock_syntax::line_col(source, at.lo).0
-        } else {
-            let text = std::fs::read_to_string(path).ok()?;
-            spock_syntax::line_col(&text, at.lo).0
-        };
-        let want = Target::Action { line };
+        let want = self.action_target(path, at)?;
         self.all.iter().find(|d| {
             d.claim == Claim::Unreachable && &d.path == path && d.target.as_ref() == Some(&want)
         })
+    }
+
+    /// The target an action starting at `at` in `path` has.
+    fn action_target(&self, path: &str, at: Span) -> Option<Target> {
+        let text = self.texts.get(path)?;
+        Some(Target::Action { line: spock_syntax::line_col(text, at.lo).0 })
+    }
+
+    /// The `unreachable` directives on arms that the search of `program` can't check: those
+    /// whose decision isn't among `arms`, which `check_arms` gives for every decision of the
+    /// code it compiles, taken or not. An arm of `init`, of an invariant's or a property's
+    /// helper, or of a `fn` the actions never call, is never searched.
+    pub(crate) fn unchecked_arms(
+        &self,
+        program: &Program,
+        arms: &[spock_engine::Arm],
+    ) -> Vec<&Directive> {
+        let known: std::collections::HashSet<(&str, Target)> = arms
+            .iter()
+            .filter_map(|a| {
+                let path = program.files.get(a.decision.file as usize)?;
+                let (lo, hi, index, of) = (a.decision.lo, a.decision.hi, a.index, a.of);
+                Some((path.as_str(), Target::Arm { lo, hi, index, of }))
+            })
+            .collect();
+        self.unchecked(|t| matches!(t, Target::Arm { .. }), &known)
+    }
+
+    /// The `unreachable` directives on actions that the coverage search of `program` can't
+    /// check: those that aren't among `actions`, the actions `next` takes (`init` and `next`
+    /// themselves aren't). With no `actions`, the search gave no coverage, so none is checked.
+    pub(crate) fn unchecked_actions(
+        &self,
+        program: &Program,
+        actions: Option<&[spock_ir::ActionId]>,
+    ) -> Vec<&Directive> {
+        let known: std::collections::HashSet<(&str, Target)> = actions
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&id| {
+                let span = program.actions[id.index()].span;
+                let path = program.files.get(span.file as usize)?;
+                Some((path.as_str(), self.action_target(path, span)?))
+            })
+            .collect();
+        self.unchecked(|t| matches!(t, Target::Action { .. }), &known)
+    }
+
+    fn unchecked(
+        &self,
+        kind: impl Fn(&Target) -> bool,
+        known: &std::collections::HashSet<(&str, Target)>,
+    ) -> Vec<&Directive> {
+        self.all
+            .iter()
+            .filter(|d| d.claim == Claim::Unreachable)
+            .filter(|d| {
+                d.target
+                    .as_ref()
+                    .is_some_and(|t| kind(t) && !known.contains(&(d.path.as_str(), t.clone())))
+            })
+            .collect()
     }
 }
 
 /// The directives in one file, each with the target its place gives it.
 pub(crate) fn scan(path: &str, file: u32, text: &str) -> Vec<Directive> {
     let lines = Lines::of(text);
+    let blocks = block_comments(text);
+    let in_block = |at: u32| blocks.iter().any(|&(lo, hi)| lo <= at && at < hi);
     let comments: Vec<(u32, u32, Claim)> = (0..lines.starts.len())
         .filter_map(|line| {
             let (lo, hi) = lines.range(line);
             let body = &text[lo as usize..hi as usize];
             let at = comment_start(body)?;
-            let rest = body[at + 2..].trim_start();
+            // A `//` inside a `/* */` comment (code commented out) is no directive.
+            if in_block(lo + at as u32) {
+                return None;
+            }
+            // `/// spock:` too: spock has no doc comments, so it is the same comment.
+            let rest = body[at + 2..].trim_start_matches('/').trim_start();
             let words = rest.strip_prefix("spock:")?;
             let head = words.split("--").next().unwrap_or("").trim();
             let claim = if head == "unreachable" {
@@ -161,6 +226,73 @@ pub(crate) fn scan(path: &str, file: u32, text: &str) -> Vec<Directive> {
         .collect()
 }
 
+/// The byte ranges of `text`'s `/* */` comments, which nest as the lexer's do, outside string
+/// and character literals and `//` comments.
+fn block_comments(text: &str) -> Vec<(u32, u32)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut depth, mut start) = (0, 0usize, 0);
+    while i < bytes.len() {
+        let next = bytes.get(i + 1).copied();
+        if depth > 0 {
+            match (bytes[i], next) {
+                (b'/', Some(b'*')) => {
+                    depth += 1;
+                    i += 2;
+                }
+                (b'*', Some(b'/')) => {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        out.push((start as u32, i as u32));
+                    }
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match (bytes[i], next) {
+            (b'/', Some(b'*')) => {
+                (depth, start) = (1, i);
+                i += 2;
+            }
+            // A line comment: skip to its line's end.
+            (b'/', Some(b'/')) => {
+                i = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+            }
+            (b'"', _) => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            // A character literal (`'"'`, `'\\''`): skip it whole, or just the `'`.
+            (b'\'', _) => {
+                let line_end = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                i += 1 + char_literal_width(&text[i..line_end]).unwrap_or(0);
+            }
+            _ => i += 1,
+        }
+    }
+    if depth > 0 {
+        out.push((start as u32, bytes.len() as u32));
+    }
+    out
+}
+
+/// The width after a `'` that starts `line` of the character literal it opens, through its
+/// closing `'`, or `None` when it opens none.
+fn char_literal_width(line: &str) -> Option<usize> {
+    let rest = line.get(1..)?;
+    let width = if let Some(escaped) = rest.strip_prefix('\\') {
+        escaped.chars().next().map_or(1, |c| 1 + c.len_utf8())
+    } else {
+        rest.chars().next().map_or(0, char::len_utf8)
+    };
+    (line.as_bytes().get(1 + width) == Some(&b'\'')).then_some(width + 1)
+}
+
 /// Where `//` starts a comment in `line`, outside a string literal.
 fn comment_start(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
@@ -172,14 +304,8 @@ fn comment_start(line: &str) -> Option<usize> {
             b'"' => in_string = !in_string,
             // A character literal, so its `"` opens no string: `'"'`, `'\\''`, `'é'`.
             b'\'' if !in_string => {
-                let rest = &line[i + 1..];
-                let width = if let Some(escaped) = rest.strip_prefix('\\') {
-                    escaped.chars().next().map_or(1, |c| 1 + c.len_utf8())
-                } else {
-                    rest.chars().next().map_or(0, char::len_utf8)
-                };
-                if line.as_bytes().get(i + 1 + width) == Some(&b'\'') {
-                    i += 1 + width;
+                if let Some(width) = char_literal_width(&line[i..]) {
+                    i += width;
                 }
             }
             b'/' if !in_string && bytes.get(i + 1) == Some(&b'/') => return Some(i),
@@ -325,6 +451,10 @@ impl Walk<'_, '_> {
                     let refusal =
                         Target::Arm { lo: value.span.lo, hi: value.span.hi, index: 1, of: 2 };
                     self.above(span.lo, &refusal);
+                    // And one at the end of its line, after the value: the place that marks
+                    // the refusal however `spock fmt` lays out the lines above it.
+                    let line = self.lines.line_of(value.span.hi);
+                    self.out.push(Place { line, after: value.span.hi, target: refusal.clone() });
                     self.expr(value);
                 }
                 Stmt::Require { cond, .. } => self.expr(cond),
@@ -371,12 +501,15 @@ impl Walk<'_, '_> {
             ExprKind::Match { scrutinee, arms } => {
                 self.expr(scrutinee);
                 let of = arms.len() as u32;
+                // The engine lowers a `match` with a guard into other decisions, whose arms
+                // aren't the source's: its arms' directives can't be checked.
+                let guarded = arms.iter().any(|arm| arm.guard.is_some());
                 for (index, arm) in arms.iter().enumerate() {
-                    let target = Target::Arm {
-                        lo: scrutinee.span.lo,
-                        hi: scrutinee.span.hi,
-                        index: index as u32,
-                        of,
+                    let (lo, hi, index) = (scrutinee.span.lo, scrutinee.span.hi, index as u32);
+                    let target = if guarded {
+                        Target::GuardedArm { lo, hi, index }
+                    } else {
+                        Target::Arm { lo, hi, index, of }
                     };
                     self.above(arm.span.lo, &target);
                     self.arm_body(&arm.body, &target);
@@ -585,6 +718,69 @@ impl S {
         let found = scan("t.spock", 0, &spaced);
         assert!(!found[0].ambiguous);
         assert!(matches!(found[0].target, Some(Target::Arm { index: 1, of: 2, .. })));
+    }
+
+    #[test]
+    fn a_comment_at_the_end_of_a_require_let_marks_its_refusal() {
+        // The placement that survives `spock fmt`, which drops a blank line after a `{`.
+        let text = "\
+struct S { o: Option<0..=2> }
+
+impl S {
+    action step(self) -> S {
+        if self.o == None {
+            require let Some(z) = self.o; // spock: unreachable -- o is set here
+            self
+        } else {
+            self
+        }
+    }
+}
+";
+        let found = scan("t.spock", 0, text);
+        assert!(!found[0].ambiguous);
+        assert!(matches!(found[0].target, Some(Target::Arm { index: 1, of: 2, .. })));
+    }
+
+    #[test]
+    fn an_arm_of_a_guarded_match_is_marked_as_one() {
+        // The engine lowers a guarded `match` into other decisions: lint can't check it.
+        let text = "\
+fn f(o: Option<0..=2>) -> Int {
+    match o {
+        Some(v) if v > 1 => 0,
+        // spock: unreachable
+        Some(v) => v,
+        None => 1,
+    }
+}
+";
+        let found = targets(text);
+        assert!(matches!(found[0].1, Some(Target::GuardedArm { index: 1, .. })), "{found:?}");
+    }
+
+    #[test]
+    fn a_directive_in_a_block_comment_isnt_one_and_a_triple_slash_is() {
+        let text = "\
+fn f(b: Bool) -> Int {
+    /* if b {
+        // spock: unreachable
+        1
+    } /* nested */ else { 2 } */
+    if b {
+        /// spock: unreachable
+        1
+    } else {
+        2
+    }
+}
+";
+        let found = targets(text);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, 7);
+        assert!(matches!(found[0].1, Some(Target::Arm { index: 0, .. })), "{found:?}");
+        assert_eq!(block_comments("a /* b /* c */ d */ e"), [(2, 19)]);
+        assert_eq!(block_comments(r#"s = "/*"; '"'; // /* x"#), []);
     }
 
     #[test]
