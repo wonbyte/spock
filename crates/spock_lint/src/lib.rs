@@ -20,10 +20,18 @@
 //!   across every model of the file.
 //! - `dead-arm` (warning, `spec-bug`; note, `configuration`): an arm of an `if` or `match`
 //!   in `next` that no reachable state takes.
+//! - `unreachable-taken` (error, `spec-bug`): an arm or an action a `// spock: unreachable`
+//!   comment marks, which a reachable state of the model takes ([`directive`], RFD0027). The
+//!   arms and actions such a comment marks, and no state takes, get no `dead-arm` or
+//!   `dead-action`.
+//! - `directive-unattached`, `directive-ambiguous` and `directive-unknown` (warning,
+//!   `annotation`): a `// spock:` comment that marks nothing, whose place names two targets,
+//!   or that says something spock doesn't know.
 
 pub mod symmetry;
 
 mod arms;
+mod directive;
 mod guard;
 mod vacuous;
 
@@ -107,9 +115,12 @@ pub fn lint(spec: &str, source: &str, program: &Program, options: &LintOptions) 
         lints.push(inert_symmetry(program, one, &inert));
     }
     lints.extend(vacuous::lints(spec, source, program));
+    let directives = directive::Directives::of(spec, source, program);
+    lints.extend(directive_lints(spec, source, program, &directives));
     if !options.no_search {
-        lints.extend(coverage_lints(spec, source, program, options.max_distinct, root));
-        lints.extend(arms::lints(spec, source, program, options.max_distinct, root));
+        let budget = options.max_distinct;
+        lints.extend(coverage_lints(spec, source, program, budget, root, &directives));
+        lints.extend(arms::lints(spec, source, program, budget, root, &directives));
     }
     LintReport {
         version: VERSION,
@@ -408,10 +419,25 @@ fn coverage_lints(
     program: &Program,
     budget: u64,
     root: Option<&std::path::Path>,
+    directives: &directive::Directives,
 ) -> Vec<Lint> {
     let model = &program.model.name;
     let options = Options { max_distinct: Some(budget), ..Options::exact() };
     let (report, covered) = cover::cover(program, &options, &[Family::Guards]);
+    let marked = |action: spock_ir::ActionId| {
+        directives.action(program, program.actions[action.index()].span)
+    };
+    // An action the search took a step of: a claim that it's unreachable is false, whether or
+    // not the search finished.
+    let mut lints: Vec<Lint> = covered
+        .iter()
+        .flat_map(|c| &c.actions.witnesses)
+        .filter_map(|(action, _)| {
+            let directive = marked(*action)?;
+            let name = &program.actions[action.index()].name;
+            Some(unreachable_taken(spec, source, program, directive, name.clone()))
+        })
+        .collect();
     let Some(covered) = covered else {
         let reason = match &report.outcome {
             Outcome::Ok => "it didn't run".to_string(),
@@ -424,17 +450,45 @@ fn coverage_lints(
             Outcome::Deadlock { .. } => "the check found deadlock".to_string(),
             Outcome::Error { message, .. } => message.clone(),
         };
-        return vec![note(
+        lints.push(note(
             "coverage-unavailable",
             format!(
                 "the coverage search gave no goals, so dead actions and redundant guards \
                  weren't looked for: {reason}"
             ),
             format!("run `spock check {spec} --model {model}` and fix what stops it"),
-        )];
+        ));
+        // Nor were the actions' `spock: unreachable` claims: say so at each, so a claim the
+        // search would refute isn't taken for one it checked.
+        lints.extend(directives.unchecked_actions(program, None).into_iter().map(|d| {
+            directive_unchecked(
+                spec,
+                source,
+                program,
+                d,
+                "the coverage search gave no answer (see `coverage-unavailable`), so no \
+                 action's claim was checked",
+            )
+        }));
+        return lints;
     };
+    // The actions `next` takes are the witnessed ones and the rest: a directive on any other
+    // action (`init`, `next` itself, one `next` never calls) is checked by nothing.
+    let searched: Vec<spock_ir::ActionId> = (covered.actions.witnesses.iter().map(|(a, _)| *a))
+        .chain(covered.actions.unreachable.iter().copied())
+        .collect();
+    lints.extend(directives.unchecked_actions(program, Some(&searched)).into_iter().map(|d| {
+        directive_unchecked(
+            spec,
+            source,
+            program,
+            d,
+            "it isn't an action `next` takes (it is `init`, `next` itself, or an action `next` \
+             never calls), so no search checks it",
+        )
+    }));
     if !covered.actions.complete {
-        return vec![note(
+        lints.push(note(
             "coverage-incomplete",
             format!(
                 "the coverage search stopped at {} distinct states, before every \
@@ -443,14 +497,17 @@ fn coverage_lints(
                 report.distinct
             ),
             format!("rerun with a larger `--max-distinct`, above {budget}"),
-        )];
+        ));
+        return lints;
     }
 
-    let mut lints = Vec::new();
     let constrained = covered.actions.constrained;
-    if !covered.actions.unreachable.is_empty() {
+    // An action a directive marks unreachable is dead by design: the claim holds.
+    let dead: Vec<spock_ir::ActionId> =
+        covered.actions.unreachable.iter().copied().filter(|&a| marked(a).is_none()).collect();
+    if !dead.is_empty() {
         let sibling_taken = sibling_taken_actions(spec, source, program, &options, root);
-        for &action_id in &covered.actions.unreachable {
+        for &action_id in &dead {
             let act = &program.actions[action_id.index()];
             let key = action_key(spec, source, program, act.span, &act.name);
             let taken_in = sibling_taken
@@ -572,6 +629,131 @@ fn is_domain_guard(program: &Program, action: &str, goal: &RequireGoal) -> bool 
     found
 }
 
+/// `unreachable-taken`: the search took `what`, which `directive` claims no state takes.
+pub(crate) fn unreachable_taken(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    directive: &directive::Directive,
+    what: String,
+) -> Lint {
+    let model = &program.model.name;
+    Lint {
+        code: "unreachable-taken",
+        severity: "error",
+        class: "spec-bug",
+        message: format!(
+            "{what} is marked `spock: unreachable`, but a reachable state of model {model} \
+             takes it: the claim is false"
+        ),
+        location: span_location(spec, source, program, directive.span),
+        span: Some(directive.span),
+        fix: format!(
+            "find the behavior of {model} that reaches it and fix the model or the code, or \
+             delete the comment if it is meant to run"
+        ),
+        verify: format!("`spock lint {spec} --model {model}` reports no `unreachable-taken`"),
+        breaks: Vec::new(),
+        measured: None,
+    }
+}
+
+/// `directive-unchecked`: a `spock: unreachable` claim no search of `program` checks, `why`.
+pub(crate) fn directive_unchecked(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    directive: &directive::Directive,
+    why: &str,
+) -> Lint {
+    let model = &program.model.name;
+    Lint {
+        code: "directive-unchecked",
+        severity: "warning",
+        class: "annotation",
+        message: format!("`spock: unreachable` isn't checked in model {model}: {why}"),
+        location: span_location(spec, source, program, directive.span),
+        span: Some(directive.span),
+        fix: "mark an arm or an action that `next` reaches, or delete the comment".into(),
+        verify: format!("`spock lint {spec} --model {model}` reports no `directive-unchecked`"),
+        breaks: Vec::new(),
+        measured: None,
+    }
+}
+
+/// `directive-unattached` and `directive-unknown`: `// spock:` comments that claim nothing.
+fn directive_lints(
+    spec: &str,
+    source: &str,
+    program: &Program,
+    directives: &directive::Directives,
+) -> Vec<Lint> {
+    let lint = |d: &directive::Directive, code, message: String, fix: &str| Lint {
+        code,
+        severity: "warning",
+        class: "annotation",
+        message,
+        location: span_location(spec, source, program, d.span),
+        span: Some(d.span),
+        fix: fix.to_string(),
+        verify: format!("`spock lint` no longer reports `{code}` here"),
+        breaks: Vec::new(),
+        measured: None,
+    };
+    directives
+        .all
+        .iter()
+        .filter_map(|d| match (&d.claim, &d.target) {
+            (directive::Claim::Unknown(word), _) if word.starts_with("unreachable ") => Some(lint(
+                d,
+                "directive-unknown",
+                format!(
+                    "`spock: {word}` isn't a directive spock knows: a reason after \
+                         `unreachable` goes after `--`"
+                ),
+                "write `// spock: unreachable -- <reason>`",
+            )),
+            (directive::Claim::Unknown(word), _) => Some(lint(
+                d,
+                "directive-unknown",
+                format!("`spock: {word}` isn't a directive spock knows; it knows `unreachable`"),
+                "write `// spock: unreachable -- <reason>`, or start the comment with another \
+                 word than `spock:`",
+            )),
+            (directive::Claim::Unreachable, None) if d.ambiguous => Some(lint(
+                d,
+                "directive-ambiguous",
+                "`spock: unreachable` could mark the arm whose block it opens or the \
+                 `require let` below it, so it marks neither"
+                    .to_string(),
+                "to mark the arm, leave a blank line between the comment and the `require \
+                 let`; to mark the `require let`'s refusal, put the comment at the end of the \
+                 `require let`'s line (both survive `spock fmt`)",
+            )),
+            (directive::Claim::Unreachable, None) => Some(lint(
+                d,
+                "directive-unattached",
+                "`spock: unreachable` marks nothing here, so nothing checks it".to_string(),
+                "put it in the comment lines directly above a `match` arm or an `action`, or \
+                 right after the `{` that opens an `if`, `else` or `match` arm's block",
+            )),
+            (directive::Claim::Unreachable, Some(directive::Target::GuardedArm { .. })) => {
+                Some(lint(
+                    d,
+                    "directive-unchecked",
+                    "`spock: unreachable` on an arm of a `match` with a guard isn't checked: \
+                     the engine lowers such a `match` into other decisions, so lint can't name \
+                     its arms"
+                        .to_string(),
+                    "move the guard into the arm's body (`P => if g { .. } else { .. }`) and mark \
+                     the arm or the branch there, or delete the comment",
+                ))
+            }
+            (directive::Claim::Unreachable, Some(_)) => None,
+        })
+        .collect()
+}
+
 fn note(code: &'static str, message: String, fix: String) -> Lint {
     Lint {
         code,
@@ -629,7 +811,8 @@ fn dead_action(
         span: action_span,
         fix: format!(
             "find the guard or the initial state that keeps {name} off, and fix it, or drop \
-             {name} from `next` if the model is meant not to take it"
+             {name} from `next` if the model is meant not to take it; if the design rules it \
+             out, mark it `// spock: unreachable`"
         ),
         verify: format!("`spock lint` no longer reports `dead-action` for {name}"),
         breaks: Vec::new(),

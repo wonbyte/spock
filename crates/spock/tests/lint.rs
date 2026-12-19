@@ -173,6 +173,118 @@ fn an_arm_no_model_takes_is_a_spec_bug_and_one_another_model_takes_is_configurat
 }
 
 #[test]
+fn an_unreachable_comment_is_checked_not_trusted() {
+    let (code, report) = lint(&["crates/spock/tests/fixtures/lint_unreachable.spock"]);
+    // The false claim is an error, and an error fails the lint.
+    assert_eq!(code, 1, "{report}");
+    let mut got: Vec<(String, String, u64)> = report["lints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            let line = l["location"]["line"].as_u64().unwrap();
+            (l["code"].as_str().unwrap().into(), l["severity"].as_str().unwrap().into(), line)
+        })
+        .collect();
+    got.sort();
+    let find = |code: &str, severity: &str, line: u64| (code.into(), severity.into(), line);
+    // The claims on `rec`'s `None` arm, `set`'s `then` arm and `reset` hold: no `dead-arm`
+    // and no `dead-action` for them. The comment that could mark the `else` arm or the
+    // `require let` below it marks neither, so the refusal's `dead-arm` stays.
+    assert_eq!(
+        got,
+        [
+            find("dead-arm", "warning", 51),
+            find("directive-ambiguous", "warning", 50),
+            find("directive-unattached", "warning", 57),
+            find("directive-unknown", "warning", 43),
+            find("directive-unknown", "warning", 44),
+            find("unreachable-taken", "error", 47),
+        ],
+        "{report}"
+    );
+}
+
+/// Every report of one `spock lint --json` run, one per model, and its exit code.
+fn lint_reports(args: &[&str]) -> (i32, Vec<Value>) {
+    let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .args(["lint", "--json"])
+        .args(args)
+        .output()
+        .expect("spock runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reports = stdout.lines().map(|l| serde_json::from_str(l).expect("a JSON report")).collect();
+    (output.status.code().unwrap_or(-1), reports)
+}
+
+/// The `unreachable-taken` and `directive-*` findings of `report`, as (code, line), sorted.
+fn claims(report: &Value) -> Vec<(String, u64)> {
+    let mut got: Vec<(String, u64)> = report["lints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| {
+            let code = l["code"].as_str().unwrap();
+            code == "unreachable-taken" || code.starts_with("directive-")
+        })
+        .map(|l| (l["code"].as_str().unwrap().into(), l["location"]["line"].as_u64().unwrap()))
+        .collect();
+    got.sort();
+    got
+}
+
+const CHECKED: &str = "crates/spock/tests/fixtures/lint_unreachable_checked.spock";
+
+#[test]
+fn a_claim_no_search_checks_is_said_to_be_unchecked() {
+    // `init` (19), a decision only the invariant evaluates (26) and a guarded `match`'s arm
+    // (36) are checked by no search: each is a warning, never a claim that holds. `up` (42)
+    // is taken in both models; the `then` arm of `if WIDE` (46) only in `wide`.
+    let (code, reports) = lint_reports(&[CHECKED]);
+    assert_eq!(code, 1);
+    let find = |code: &str, line: u64| (code.to_string(), line);
+    let unchecked = [
+        find("directive-unchecked", 19),
+        find("directive-unchecked", 26),
+        find("directive-unchecked", 36),
+    ];
+    let by_model = |model: &str| {
+        let report = reports.iter().find(|r| r["model"] == model).expect("the model's report");
+        claims(report)
+    };
+    let mut narrow = unchecked.to_vec();
+    narrow.push(find("unreachable-taken", 42));
+    narrow.sort();
+    assert_eq!(by_model("narrow"), narrow);
+    let mut wide = unchecked.to_vec();
+    wide.extend([find("unreachable-taken", 42), find("unreachable-taken", 46)]);
+    wide.sort();
+    assert_eq!(by_model("wide"), wide);
+}
+
+#[test]
+fn a_search_the_budget_stops_still_refutes_a_claim() {
+    // One witness is enough: the action `up` is taken before the search stops.
+    let (code, report) = lint(&[CHECKED, "--model", "narrow", "--max-distinct", "1"]);
+    assert_eq!(code, 1, "{report}");
+    let codes: Vec<&str> =
+        report["lints"].as_array().unwrap().iter().map(|l| l["code"].as_str().unwrap()).collect();
+    assert!(codes.contains(&"coverage-incomplete"), "{report}");
+    assert!(claims(&report).contains(&("unreachable-taken".to_string(), 42)), "{report}");
+}
+
+#[test]
+fn a_model_that_fails_to_load_outranks_a_refuted_claim() {
+    let (code, reports) =
+        lint_reports(&["crates/spock/tests/fixtures/lint_unreachable_failed.spock"]);
+    // `refuted`'s error alone would exit 1; `broken` doesn't load, and 150 wins.
+    assert_eq!(code, 150);
+    let refuted = reports.iter().find(|r| r["model"] == "refuted").expect("refuted's report");
+    assert_eq!(claims(refuted), [("unreachable-taken".to_string(), 16)]);
+}
+
+#[test]
 fn a_symmetry_over_one_atom_is_inert() {
     let (code, report) = lint(&[
         "crates/spock/tests/fixtures/symmetry_inert.spock",

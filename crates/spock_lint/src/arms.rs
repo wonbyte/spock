@@ -16,7 +16,7 @@ use spock_engine::{Arm, ArmKind, Options, Outcome};
 use spock_ir::Program;
 use spock_report::json::Location;
 
-use crate::{Lint, span_location, span_text};
+use crate::{Lint, directive::Directives, span_location, span_text};
 
 /// An arm's key across models: the decision's place (file, line, column) and the arm's index.
 type Key = (String, usize, usize, u32);
@@ -32,19 +32,57 @@ pub(crate) fn lints(
     program: &Program,
     budget: u64,
     root: Option<&std::path::Path>,
+    directives: &Directives,
 ) -> Vec<Lint> {
     let options = Options { max_distinct: Some(budget), ..Options::exact() };
     let (report, found) = spock_engine::check_arms(program, &options);
+    // A state the search reached took the arm, so a claim that it's unreachable is false,
+    // whether or not the search finished.
+    let mut out: Vec<Lint> = found
+        .iter()
+        .filter(|(_, taken)| *taken)
+        .filter_map(|(arm, _)| {
+            let directive = directives.arm(program, arm.decision, arm.index, arm.of)?;
+            let decision =
+                span_text(spec, source, program, arm.decision).unwrap_or_else(|| "?".to_string());
+            Some(crate::unreachable_taken(
+                spec,
+                source,
+                program,
+                directive,
+                format!("{} of `{}`", which(arm), one_line(&decision)),
+            ))
+        })
+        .collect();
+    // A claim on a decision the engine never compiled for this model (in `init`, an
+    // invariant's helper, a `fn` the actions never call) is checked by nothing: say so.
+    let compiled: Vec<Arm> = found.iter().map(|(arm, _)| *arm).collect();
+    out.extend(directives.unchecked_arms(program, &compiled).into_iter().map(|d| {
+        crate::directive_unchecked(
+            spec,
+            source,
+            program,
+            d,
+            "no action of the model evaluates this decision (it is in `init`, an invariant or \
+             a property, or a `fn` no action calls), so no search checks it",
+        )
+    }));
     // Only report dead arms after a complete, clean search.
     if report.outcome != Outcome::Ok || report.distinct >= budget {
-        return Vec::new();
+        return out;
     }
     let constrained =
         !program.model.constraints.is_empty() || !program.model.step_constraints.is_empty();
-    let dead: Vec<Arm> =
-        found.into_iter().filter_map(|(arm, taken)| (!taken).then_some(arm)).collect();
+    // An arm a directive marks unreachable is dead by design: the claim holds.
+    let dead: Vec<Arm> = found
+        .into_iter()
+        .filter(|(arm, taken)| {
+            !taken && directives.arm(program, arm.decision, arm.index, arm.of).is_none()
+        })
+        .map(|(arm, _)| arm)
+        .collect();
     if dead.is_empty() {
-        return Vec::new();
+        return out;
     }
     let model = &program.model.name;
     let others: Vec<String> = spock_syntax::parse(source)
@@ -73,20 +111,32 @@ pub(crate) fn lints(
         })
         .collect();
     let consts: BTreeSet<&str> = program.consts.iter().map(|k| k.name.as_str()).collect();
-    dead.into_iter()
-        .map(|arm| {
-            let key = arm_key(spec, source, program, &arm);
-            let elsewhere = key
-                .as_ref()
-                .and_then(|k| taken.iter().find(|(_, keys)| keys.contains(k)))
-                .map(|(m, _)| m.as_str());
-            let decision =
-                span_text(spec, source, program, arm.decision).unwrap_or_else(|| "?".to_string());
-            let location = span_location(spec, source, program, arm.decision);
-            let constant = reads_only(&decision, &consts);
-            dead_arm(arm, &decision, location, constrained, elsewhere, constant)
-        })
-        .collect()
+    out.extend(dead.into_iter().map(|arm| {
+        let key = arm_key(spec, source, program, &arm);
+        let elsewhere = key
+            .as_ref()
+            .and_then(|k| taken.iter().find(|(_, keys)| keys.contains(k)))
+            .map(|(m, _)| m.as_str());
+        let decision =
+            span_text(spec, source, program, arm.decision).unwrap_or_else(|| "?".to_string());
+        let location = span_location(spec, source, program, arm.decision);
+        let constant = reads_only(&decision, &consts);
+        dead_arm(arm, &decision, location, constrained, elsewhere, constant)
+    }));
+    out
+}
+
+/// Which arm `arm` is, as findings name it: "the `then` arm", "arm 2 of 3".
+fn which(arm: &Arm) -> String {
+    match (arm.kind, arm.index) {
+        (ArmKind::If, 0) => "the `then` arm".to_string(),
+        (ArmKind::If, _) => "the `else` arm".to_string(),
+        (ArmKind::Match, i) => format!("arm {} of {}", i + 1, arm.of),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether the decision's text names nothing but the model's constants (and literals).
@@ -106,12 +156,8 @@ fn dead_arm(
     taken_in: Option<&str>,
     constant: bool,
 ) -> Lint {
-    let decision = decision.split_whitespace().collect::<Vec<_>>().join(" ");
-    let which = match (arm.kind, arm.index) {
-        (ArmKind::If, 0) => "the `then` arm".to_string(),
-        (ArmKind::If, _) => "the `else` arm".to_string(),
-        (ArmKind::Match, i) => format!("arm {} of {}", i + 1, arm.of),
-    };
+    let decision = one_line(decision);
+    let which = which(&arm);
     let within = if constrained { " within the model's constraints" } else { "" };
     let verify = format!(
         "`spock lint` no longer reports {which} of `{decision}` once a reachable state takes it"
@@ -151,7 +197,8 @@ fn dead_arm(
         location,
         span: Some(arm.decision),
         fix: "find what keeps the decision one way (an input `next` never offers, a value \
-              that can't arise) and widen the model, or remove the arm if it can't happen"
+              that can't arise) and widen the model, or remove the arm if it can't happen; if \
+              the design rules it out and the code keeps it, mark it `// spock: unreachable`"
             .into(),
         verify,
         breaks: Vec::new(),
