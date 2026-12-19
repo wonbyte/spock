@@ -61,7 +61,7 @@ pub(crate) fn lints(
     let taken: Vec<(String, Arc<HashSet<Key>>)> = others
         .iter()
         .filter_map(|m| {
-            let key = (spec.to_owned(), m.clone(), budget);
+            let key = crate::searches::model_key(spec, source, m, budget);
             let keys = searches.arms.get_or(key, || {
                 let mut other = crate::load_sibling(spec, source, m, root)?;
                 // Strip invariants/properties/deadlock so negative-test

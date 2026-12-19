@@ -9,7 +9,10 @@ use spock_engine::{Options, Report};
 use spock_ir::{BinOp, Expr, ExprKind, Program, Step};
 use spock_report::json::Location;
 
-use crate::{Searches, answer, searches::ModelKey};
+use crate::{
+    Searches, answer,
+    searches::{ModelKey, model_key},
+};
 
 /// A guard of an action: the action, where the guard starts (file, line, column), and whether
 /// it is one conjunct of a `require`.
@@ -56,6 +59,7 @@ struct Model {
 /// ([`Searches`]), whichever model of the file is linted.
 pub(crate) struct Models<'s> {
     spec: String,
+    source: String,
     models: Vec<Model>,
     budget: u64,
     searches: &'s Searches,
@@ -78,7 +82,7 @@ impl<'s> Models<'s> {
                 models.push(Model { name, program });
             }
         }
-        Models { spec: spec.to_owned(), models, budget, searches }
+        Models { spec: spec.to_owned(), source: source.to_owned(), models, budget, searches }
     }
 
     /// The comparison when deleting the guard at `location` (or its conjunct there when
@@ -92,7 +96,7 @@ impl<'s> Models<'s> {
         let guard: GuardKey =
             (action.to_owned(), location.file.clone(), location.line, location.column, part);
         for (i, model) in self.models.iter().enumerate() {
-            let key: ModelKey = (self.spec.clone(), model.name.clone(), budget);
+            let key: ModelKey = model_key(&self.spec, &self.source, &model.name, budget);
             let effect = self.searches.effects.get_or((key.clone(), guard.clone()), || {
                 model.effect(action, location, part, budget, || {
                     self.searches

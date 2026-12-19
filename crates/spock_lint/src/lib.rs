@@ -61,7 +61,10 @@ pub struct LintOptions {
     /// Optional `--root` directory used to resolve `use` imports when loading sibling models.
     pub root: Option<std::path::PathBuf>,
     /// The searches of the file's models so far: share one across the calls of a run that
-    /// lints several models of a file, so each model is searched once ([`Searches`]).
+    /// lints several models of a file, so each model is searched once ([`Searches`]). The
+    /// answers are keyed by the spec's path and text, the model's name and the budget, so the
+    /// `program` each call passes must be what loading that model of that text gives; and as
+    /// an imported file's edits aren't seen, a long-lived caller makes a new one per request.
     pub searches: Arc<Searches>,
 }
 
@@ -548,7 +551,7 @@ fn sibling_taken_actions(
         .into_iter()
         .filter_map(|m| {
             let budget = options.max_distinct.unwrap_or(u64::MAX);
-            let key = (spec.to_owned(), m.clone(), budget);
+            let key = searches::model_key(spec, source, &m, budget);
             let keys = searches.actions.get_or(key, || {
                 let mut other = load_sibling(spec, source, &m, root)?;
                 // Strip invariants/properties/deadlock so negative-test

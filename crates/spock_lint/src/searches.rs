@@ -7,8 +7,10 @@
 //! same budget, for the same answer.
 //!
 //! [`Searches`] keeps each answer for the rest of the run. A run shares one across its
-//! [`crate::lint`] calls, through [`crate::LintOptions::searches`]; the files mustn't change
-//! meanwhile, so a long-lived caller (an editor, an MCP server) makes a new one per request.
+//! [`crate::lint`] calls, through [`crate::LintOptions::searches`]. An answer is keyed by the
+//! spec's path and a hash of its text, so an edited spec is searched afresh; but an imported
+//! file's edits aren't seen, so a long-lived caller (an editor, an MCP server) makes a new one
+//! per request.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,8 +18,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// A model of a file, searched within a budget: `(spec, model, budget)`.
-pub(crate) type ModelKey = (String, String, u64);
+/// A model of a file, searched within a budget: `(spec, hash of its text, model, budget)`.
+pub(crate) type ModelKey = (String, u64, String, u64);
+
+/// The key of model `model` of `spec`, whose text is `source`, searched within `budget`.
+pub(crate) fn model_key(spec: &str, source: &str, model: &str, budget: u64) -> ModelKey {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    (spec.to_owned(), hasher.finish(), model.to_owned(), budget)
+}
 
 /// What one run of `spock lint` found so far. Cheap to share: clone the [`Arc`] that holds it.
 #[derive(Default)]
@@ -46,11 +56,13 @@ impl std::fmt::Debug for Searches {
 /// Answers by key, each computed once.
 pub(crate) struct Memo<K, V> {
     answers: Mutex<HashMap<K, V>>,
+    /// How many searches ran: one per key, but for two callers racing on a new key.
+    runs: std::sync::atomic::AtomicUsize,
 }
 
 impl<K, V> Default for Memo<K, V> {
     fn default() -> Self {
-        Memo { answers: Mutex::new(HashMap::new()) }
+        Memo { answers: Mutex::new(HashMap::new()), runs: Default::default() }
     }
 }
 
@@ -61,12 +73,19 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
         if let Some(found) = self.lock().get(&key) {
             return found.clone();
         }
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let answer = search();
         self.lock().entry(key).or_insert(answer).clone()
     }
 
     fn len(&self) -> usize {
         self.lock().len()
+    }
+
+    /// How many searches this memo ran.
+    #[cfg(test)]
+    pub(crate) fn runs(&self) -> usize {
+        self.runs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
@@ -78,6 +97,84 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file of two models whose lint searches each other: model `off` has dead arms that
+    /// model `on` takes, so `off`'s lint searches `on`, and `on`'s searches `off`.
+    const TWO_MODELS: &str = "\
+const ON: Bool;
+
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action step(self) -> State {
+        require self.x < 2;
+        if ON { State { x: self.x + 1 } } else { State { x: 2 } }
+    }
+
+    action done(self) -> State {
+        require self.x == 2;
+        self
+    }
+
+    action next(self) -> State {
+        any { self.step(), self.done() }
+    }
+}
+
+model on {
+    init = State::init;
+    next = State::next;
+    const ON = true;
+}
+
+model off {
+    init = State::init;
+    next = State::next;
+    const ON = false;
+}
+";
+
+    #[test]
+    fn a_run_searches_each_sibling_once_whichever_model_it_lints() {
+        let spec = "dead_arm.spock";
+        let searches = Arc::new(Searches::default());
+        let lint = |model: &str| {
+            let program = spock_types::load(spec, TWO_MODELS, Some(model)).expect("it loads");
+            let options = crate::LintOptions {
+                max_distinct: 10_000,
+                searches: searches.clone(),
+                ..Default::default()
+            };
+            crate::lint(spec, TWO_MODELS, &program, &options)
+        };
+        let first = (lint("on"), lint("off"));
+        // Each model's lint searched the other once, for its arms and its actions.
+        let runs = |s: &Searches| (s.arms.runs(), s.actions.runs());
+        let after_one_pass = runs(&searches);
+        assert!(after_one_pass.0 <= 2 && after_one_pass.1 <= 2, "{after_one_pass:?}");
+        assert!(after_one_pass.0 + after_one_pass.1 > 0, "the fixture needs sibling searches");
+        // Linting both again searches nothing new, and finds the same.
+        let again = (lint("on"), lint("off"));
+        assert_eq!(runs(&searches), after_one_pass);
+        assert_eq!(crate::to_json(&first.0), crate::to_json(&again.0));
+        assert_eq!(crate::to_json(&first.1), crate::to_json(&again.1));
+        // An edit to the spec's text is searched afresh, not answered from the memo.
+        let edited = format!("{TWO_MODELS}\n// an edit\n");
+        let program = spock_types::load(spec, &edited, Some("off")).expect("it loads");
+        let options = crate::LintOptions {
+            max_distinct: 10_000,
+            searches: searches.clone(),
+            ..Default::default()
+        };
+        crate::lint(spec, &edited, &program, &options);
+        assert!(runs(&searches).0 > after_one_pass.0, "{:?}", runs(&searches));
+    }
 
     #[test]
     fn a_memo_searches_each_key_once() {
