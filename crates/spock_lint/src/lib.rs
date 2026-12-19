@@ -25,7 +25,12 @@ pub mod symmetry;
 
 mod arms;
 mod guard;
+mod searches;
 mod vacuous;
+
+use std::sync::Arc;
+
+pub use searches::Searches;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -55,11 +60,23 @@ pub struct LintOptions {
     pub no_search: bool,
     /// Optional `--root` directory used to resolve `use` imports when loading sibling models.
     pub root: Option<std::path::PathBuf>,
+    /// The searches of the file's models so far: share one across the calls of a run that
+    /// lints several models of a file, so each model is searched once ([`Searches`]). The
+    /// answers are keyed by the spec's path and text, the model's name and the budget, so the
+    /// `program` each call passes must be what loading that model of that text gives; and as
+    /// an imported file's edits aren't seen, a long-lived caller makes a new one per request.
+    pub searches: Arc<Searches>,
 }
 
 impl Default for LintOptions {
     fn default() -> Self {
-        Self { measure: None, max_distinct: 1_000_000, no_search: false, root: None }
+        Self {
+            measure: None,
+            max_distinct: 1_000_000,
+            no_search: false,
+            root: None,
+            searches: Arc::default(),
+        }
     }
 }
 
@@ -108,8 +125,9 @@ pub fn lint(spec: &str, source: &str, program: &Program, options: &LintOptions) 
     }
     lints.extend(vacuous::lints(spec, source, program));
     if !options.no_search {
-        lints.extend(coverage_lints(spec, source, program, options.max_distinct, root));
-        lints.extend(arms::lints(spec, source, program, options.max_distinct, root));
+        let (budget, searches) = (options.max_distinct, &*options.searches);
+        lints.extend(coverage_lints(spec, source, program, budget, root, searches));
+        lints.extend(arms::lints(spec, source, program, budget, root, searches));
     }
     LintReport {
         version: VERSION,
@@ -408,6 +426,7 @@ fn coverage_lints(
     program: &Program,
     budget: u64,
     root: Option<&std::path::Path>,
+    searches: &Searches,
 ) -> Vec<Lint> {
     let model = &program.model.name;
     let options = Options { max_distinct: Some(budget), ..Options::exact() };
@@ -449,7 +468,7 @@ fn coverage_lints(
     let mut lints = Vec::new();
     let constrained = covered.actions.constrained;
     if !covered.actions.unreachable.is_empty() {
-        let sibling_taken = sibling_taken_actions(spec, source, program, &options, root);
+        let sibling_taken = sibling_taken_actions(spec, source, program, &options, root, searches);
         for &action_id in &covered.actions.unreachable {
             let act = &program.actions[action_id.index()];
             let key = action_key(spec, source, program, act.span, &act.name);
@@ -483,8 +502,9 @@ fn coverage_lints(
                 let Some(location) = span_location(spec, source, program, goal.span) else {
                     continue;
                 };
-                let models =
-                    models.get_or_insert_with(|| Models::of(spec, source, program, budget, root));
+                let models = models.get_or_insert_with(|| {
+                    Models::of(spec, source, program, budget, root, searches)
+                });
                 if let Some(measured) = models.deletable(action, &location, goal.part.is_some()) {
                     let condition = span_text(spec, source, program, goal.span)
                         .unwrap_or_else(|| "?".to_string());
@@ -497,7 +517,7 @@ fn coverage_lints(
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum ActionKey {
+pub(crate) enum ActionKey {
     Loc(String, usize, usize),
     Name(String),
 }
@@ -511,13 +531,15 @@ fn action_key(spec: &str, source: &str, program: &Program, span: Span, name: &st
 
 /// Actions taken by sibling models in the same file (within `options`'s budget), used to
 /// downgrade `dead-action` from a warning to a configuration note when another model takes it.
+/// Each sibling is searched once per run ([`Searches`]).
 fn sibling_taken_actions(
     spec: &str,
     source: &str,
     program: &Program,
     options: &Options,
     root: Option<&std::path::Path>,
-) -> Vec<(String, std::collections::HashSet<ActionKey>)> {
+    searches: &Searches,
+) -> Vec<(String, Arc<std::collections::HashSet<ActionKey>>)> {
     let model = &program.model.name;
     let others: Vec<String> = spock_syntax::parse(source)
         .map(|f| spock_types::models(&f))
@@ -528,27 +550,38 @@ fn sibling_taken_actions(
     others
         .into_iter()
         .filter_map(|m| {
-            let mut other = load_sibling(spec, source, &m, root)?;
-            // Strip invariants/properties/deadlock so negative-test (`expect = invariant(...)`)
-            // sibling models still report every action reachable under their constants.
-            other.model.invariants.clear();
-            other.model.inductive.clear();
-            other.model.step_properties.clear();
-            other.model.properties.clear();
-            other.model.deadlock = false;
-            let (_, cov) = spock_engine::cover_actions(&other, options);
-            let cov = cov?;
-            let keys: std::collections::HashSet<ActionKey> = cov
-                .witnesses
-                .into_iter()
-                .map(|(aid, _)| {
-                    let act = &other.actions[aid.index()];
-                    action_key(spec, source, &other, act.span, &act.name)
-                })
-                .collect();
+            let budget = options.max_distinct.unwrap_or(u64::MAX);
+            let key = searches::model_key(spec, source, &m, budget);
+            let keys = searches.actions.get_or(key, || {
+                let mut other = load_sibling(spec, source, &m, root)?;
+                // Strip invariants/properties/deadlock so negative-test
+                // (`expect = invariant(...)`) sibling models still report every action
+                // reachable under their constants.
+                strip_checks(&mut other);
+                let (_, cov) = spock_engine::cover_actions(&other, options);
+                let keys = cov?
+                    .witnesses
+                    .into_iter()
+                    .map(|(aid, _)| {
+                        let act = &other.actions[aid.index()];
+                        action_key(spec, source, &other, act.span, &act.name)
+                    })
+                    .collect();
+                Some(Arc::new(keys))
+            })?;
             Some((m, keys))
         })
         .collect()
+}
+
+/// Removes what a search checks but doesn't explore by (invariants, properties, deadlock), so
+/// a model of a bug, which stops at its violation, still reaches every state it can.
+pub(crate) fn strip_checks(program: &mut Program) {
+    program.model.invariants.clear();
+    program.model.inductive.clear();
+    program.model.step_properties.clear();
+    program.model.properties.clear();
+    program.model.deadlock = false;
 }
 
 /// Whether `goal`'s condition is `p in S` for a parameter `p` of `action`: the action's

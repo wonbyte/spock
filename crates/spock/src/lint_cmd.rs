@@ -101,6 +101,8 @@ pub fn run(args: LintArgs) -> ExitCode {
         }
     };
 
+    // Every model's lint searches the file's other models; the run searches each once.
+    let searches = std::sync::Arc::new(spock_lint::Searches::default());
     let mut clean_models = 0usize;
     let mut total_warnings = 0usize;
     let mut total_notes = 0usize;
@@ -166,6 +168,7 @@ pub fn run(args: LintArgs) -> ExitCode {
                     max_distinct: args.max_distinct,
                     no_search: args.no_search || unbounded || is_negative_test,
                     root: args.root.clone(),
+                    searches: searches.clone(),
                 };
                 let mut report =
                     spock_lint::lint(&case.spec, &case.source, &loaded.program, &options);

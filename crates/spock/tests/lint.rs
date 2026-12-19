@@ -172,6 +172,38 @@ fn an_arm_no_model_takes_is_a_spec_bug_and_one_another_model_takes_is_configurat
     assert_eq!(arms("on"), [note(18), bug]);
 }
 
+/// Every model's report, from one run of `spock lint` over the whole file.
+fn lint_all(spec: &str) -> Vec<Value> {
+    let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .args(["lint", "--json", spec])
+        .output()
+        .expect("spock runs");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().map(|line| serde_json::from_str(line).expect("a JSON report")).collect()
+}
+
+#[test]
+fn a_run_over_a_file_reports_each_model_as_a_run_over_that_model_alone() {
+    // A run shares each model's searches across the models it lints: the sibling searches
+    // for `dead-arm` and `dead-action`, and the deletions for `redundant-guard`. What one
+    // model's lint finds mustn't depend on which models the run linted before it.
+    for spec in [
+        "crates/spock/tests/fixtures/dead_arm.spock",
+        "crates/spock/tests/fixtures/lint_models.spock",
+    ] {
+        let all = lint_all(spec);
+        assert_eq!(all.len(), 2, "{all:?}");
+        for report in all {
+            let model = report["model"].as_str().unwrap().to_owned();
+            let (code, alone) = lint(&[spec, "--model", &model]);
+            assert_eq!(code, 0, "{alone}");
+            assert_eq!(report, alone, "{spec} {model}");
+        }
+    }
+}
+
 #[test]
 fn a_symmetry_over_one_atom_is_inert() {
     let (code, report) = lint(&[

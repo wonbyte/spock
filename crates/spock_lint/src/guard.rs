@@ -9,10 +9,18 @@ use spock_engine::{Options, Report};
 use spock_ir::{BinOp, Expr, ExprKind, Program, Step};
 use spock_report::json::Location;
 
-use crate::answer;
+use crate::{
+    Searches, answer,
+    searches::{ModelKey, model_key},
+};
+
+/// A guard of an action: the action, where the guard starts (file, line, column), and whether
+/// it is one conjunct of a `require`.
+pub(crate) type GuardKey = (String, String, usize, usize, bool);
 
 /// What deleting a guard does to one model's search.
-enum Effect {
+#[derive(Clone)]
+pub(crate) enum Effect {
     /// The same answer, states and transitions, with the deleted model's numbers.
     Same(Value),
     /// A different answer, states or transitions.
@@ -21,56 +29,82 @@ enum Effect {
     Unknown,
 }
 
-/// One model of the file, and its search once a deletion asks for it.
+/// The numbers of a search a deletion is compared on.
+#[derive(Clone)]
+pub(crate) struct Numbers {
+    answer: String,
+    distinct: u64,
+    generated: u64,
+}
+
+impl Numbers {
+    fn of(report: &Report) -> Numbers {
+        Numbers {
+            answer: answer(&report.outcome),
+            distinct: report.distinct,
+            generated: report.generated,
+        }
+    }
+}
+
+/// One model of the file.
 struct Model {
     name: String,
     program: Program,
-    report: Option<Report>,
 }
 
 /// The file's models: the linted one first, then the others. A guard one model makes
 /// redundant may be load-bearing in another, with other constants, so a deletion is checked
-/// in each.
-pub(crate) struct Models {
+/// in each. Each model's search, and each deletion's, runs once per run of `spock lint`
+/// ([`Searches`]), whichever model of the file is linted.
+pub(crate) struct Models<'s> {
+    spec: String,
+    source: String,
     models: Vec<Model>,
     budget: u64,
+    searches: &'s Searches,
 }
 
-impl Models {
+impl<'s> Models<'s> {
     pub(crate) fn of(
         spec: &str,
         source: &str,
         program: &Program,
         budget: u64,
         root: Option<&std::path::Path>,
-    ) -> Models {
+        searches: &'s Searches,
+    ) -> Models<'s> {
         let linted = &program.model.name;
-        let mut models =
-            vec![Model { name: linted.clone(), program: program.clone(), report: None }];
+        let mut models = vec![Model { name: linted.clone(), program: program.clone() }];
         let names = spock_syntax::parse(source).map(|f| spock_types::models(&f));
         for name in names.unwrap_or_default().into_iter().filter(|m| m != linted) {
             if let Some(program) = crate::load_sibling(spec, source, &name, root) {
-                models.push(Model { name, program, report: None });
+                models.push(Model { name, program });
             }
         }
-        Models { models, budget }
+        Models { spec: spec.to_owned(), source: source.to_owned(), models, budget, searches }
     }
 
     /// The comparison when deleting the guard at `location` (or its conjunct there when
     /// `part`) from `action` changes nothing in the linted model and in each other model
     /// whose searches finish; `None` when it changes something in any model, or when the
     /// linted model's searches don't finish.
-    pub(crate) fn deletable(
-        &mut self,
-        action: &str,
-        location: &Location,
-        part: bool,
-    ) -> Option<Value> {
+    pub(crate) fn deletable(&self, action: &str, location: &Location, part: bool) -> Option<Value> {
         let budget = self.budget;
         let mut checked = serde_json::Map::new();
         let mut unchecked = Vec::new();
-        for (i, model) in self.models.iter_mut().enumerate() {
-            match model.effect(action, location, part, budget) {
+        let guard: GuardKey =
+            (action.to_owned(), location.file.clone(), location.line, location.column, part);
+        for (i, model) in self.models.iter().enumerate() {
+            let key: ModelKey = model_key(&self.spec, &self.source, &model.name, budget);
+            let effect = self.searches.effects.get_or((key.clone(), guard.clone()), || {
+                model.effect(action, location, part, budget, || {
+                    self.searches
+                        .baselines
+                        .get_or(key, || Numbers::of(&search(&model.program, budget)))
+                })
+            });
+            match effect {
                 Effect::Same(numbers) => {
                     checked.insert(model.name.clone(), numbers);
                 }
@@ -91,25 +125,32 @@ impl Models {
 }
 
 impl Model {
-    fn effect(&mut self, action: &str, location: &Location, part: bool, budget: u64) -> Effect {
+    /// What deleting the guard does, compared on the model's own search, `before`.
+    fn effect(
+        &self,
+        action: &str,
+        location: &Location,
+        part: bool,
+        budget: u64,
+        before: impl FnOnce() -> Numbers,
+    ) -> Effect {
         let Some(without) = without_guard(&self.program, action, location, part) else {
             return Effect::Unknown;
         };
-        let complete = |r: &Report| r.distinct < budget;
-        let before = self.report.get_or_insert_with(|| search(&self.program, budget));
-        if !complete(before) {
+        let before = before();
+        if before.distinct >= budget {
             return Effect::Unknown;
         }
-        let after = search(&without, budget);
-        if !complete(&after) {
+        let after = Numbers::of(&search(&without, budget));
+        if after.distinct >= budget {
             return Effect::Unknown;
         }
-        if answer(&before.outcome) == answer(&after.outcome)
+        if before.answer == after.answer
             && before.distinct == after.distinct
             && before.generated == after.generated
         {
             Effect::Same(json!({
-                "answer": answer(&after.outcome),
+                "answer": after.answer,
                 "distinct": after.distinct,
                 "generated": after.generated,
             }))

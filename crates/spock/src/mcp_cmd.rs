@@ -641,6 +641,8 @@ impl SpockMcpServer {
             max_distinct: args.max_distinct.unwrap_or(100_000).clamp(1, 1_000_000),
             no_search: args.no_search,
             root: root_path.clone(),
+            // One request's models share their searches; the next request starts afresh.
+            searches: Default::default(),
         };
         let mut reports = Vec::with_capacity(cases.len());
         for case in &cases {
@@ -674,6 +676,7 @@ impl SpockMcpServer {
                         max_distinct: options.max_distinct,
                         no_search: options.no_search || unbounded || is_negative_test,
                         root: options.root.clone(),
+                        searches: options.searches.clone(),
                     };
                     let mut report =
                         spock_lint::lint(&case.spec, &case.source, &loaded.program, &model_opts);
